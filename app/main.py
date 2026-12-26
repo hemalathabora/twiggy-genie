@@ -21,12 +21,16 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import TransportSecuritySettings
 from pydantic import BaseModel, Field
+import psycopg
+from psycopg.rows import dict_row
 
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 DB_PATH = Path(os.environ.get("TWIGGY_DB", ROOT / "twiggy.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL")
 current_user: ContextVar[str | None] = ContextVar("current_user", default=None)
+DbRow = sqlite3.Row | dict[str, Any]
 
 DIETS = {"veg", "jain", "eggetarian", "nonveg"}
 CITY_CENTERS = {
@@ -39,16 +43,57 @@ CITY_CENTERS = {
 }
 
 
-def connect() -> sqlite3.Connection:
-    db = sqlite3.connect(DB_PATH, timeout=15)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    return db
+class DatabaseConnection:
+    def __init__(self, connection: Any, backend: str):
+        self.connection = connection
+        self.backend = backend
+
+    def execute(self, query: str, parameters: Any = ()) -> Any:
+        if self.backend == "postgres":
+            query = query.replace("?", "%s")
+        return self.connection.execute(query, parameters)
+
+    def executemany(self, query: str, parameters: Any) -> Any:
+        if self.backend == "postgres":
+            query = query.replace("?", "%s")
+        return self.connection.executemany(query, parameters)
+
+    def executescript(self, script: str) -> None:
+        for statement in script.split(";"):
+            if statement.strip():
+                self.execute(statement)
+
+    def __enter__(self) -> DatabaseConnection:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        try:
+            if exc_type is None:
+                self.connection.commit()
+            else:
+                self.connection.rollback()
+        finally:
+            self.connection.close()
+
+
+def connect() -> DatabaseConnection:
+    if DATABASE_URL:
+        connection = psycopg.connect(
+            DATABASE_URL, row_factory=dict_row, connect_timeout=10,
+        )
+        return DatabaseConnection(connection, "postgres")
+    connection = sqlite3.connect(DB_PATH, timeout=15)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return DatabaseConnection(connection, "sqlite")
 
 
 def initialize() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not DATABASE_URL:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect() as db:
+        if DATABASE_URL:
+            db.execute("SELECT pg_advisory_xact_lock(712345621)")
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -98,10 +143,17 @@ def initialize() -> None:
             );
             """
         )
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(chat_sessions)")}
-        if "pending_message" not in columns:
-            db.execute("ALTER TABLE chat_sessions ADD COLUMN pending_message TEXT")
-        if db.execute("SELECT COUNT(*) FROM restaurants").fetchone()[0] == 0:
+        if DATABASE_URL:
+            db.execute(
+                "ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS pending_message TEXT"
+            )
+        else:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(chat_sessions)")}
+            if "pending_message" not in columns:
+                db.execute("ALTER TABLE chat_sessions ADD COLUMN pending_message TEXT")
+        if db.execute("SELECT COUNT(*) AS count FROM restaurants").fetchone()["count"] == 0:
+            if DATABASE_URL:
+                db.execute("SELECT pg_advisory_xact_lock(712345622)")
             restaurants = json.loads((DATA / "restaurants.json").read_text(encoding="utf-8"))
             dishes = json.loads((DATA / "dishes.json").read_text(encoding="utf-8"))
             db.executemany(
@@ -128,7 +180,7 @@ def initialize() -> None:
             )
 
 
-def get_user(db: sqlite3.Connection, token: str | None) -> sqlite3.Row:
+def get_user(db: DatabaseConnection, token: str | None) -> DbRow:
     if not token:
         raise HTTPException(401, "Bearer token required")
     row = db.execute(
@@ -140,7 +192,7 @@ def get_user(db: sqlite3.Connection, token: str | None) -> sqlite3.Row:
     return row
 
 
-def profile_dict(user: sqlite3.Row) -> dict[str, Any]:
+def profile_dict(user: DbRow) -> dict[str, Any]:
     return {
         "id": user["id"], "name": user["name"], "email": user["email"],
         "city": user["city"], "address": user["address"], "diet": user["diet"],
@@ -149,13 +201,13 @@ def profile_dict(user: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def user_for_mcp() -> sqlite3.Row:
+def user_for_mcp() -> DbRow:
     token = current_user.get()
     with connect() as db:
         return get_user(db, token)
 
 
-def allowed(user: sqlite3.Row, dish: sqlite3.Row, extra_allergens: set[str] | None = None) -> bool:
+def allowed(user: DbRow, dish: DbRow, extra_allergens: set[str] | None = None) -> bool:
     allergens = {a.casefold() for a in json.loads(dish["allergens"])}
     user_allergens = {a.casefold() for a in json.loads(user["allergens"])}
     user_allergens.update(extra_allergens or set())
@@ -180,7 +232,7 @@ def distance_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
 
 
 def restaurant_search(
-    db: sqlite3.Connection, user: sqlite3.Row, cuisine: str | None = None,
+    db: DatabaseConnection, user: DbRow, cuisine: str | None = None,
     vegetarian: bool | None = None, max_price: int | None = None,
     min_rating: float | None = None, max_eta: int | None = None,
 ) -> list[dict[str, Any]]:
@@ -218,7 +270,7 @@ def restaurant_search(
     return sorted(out, key=lambda x: (-x["rating"], x["delivery_eta_minutes"]))
 
 
-def cart_hash(db: sqlite3.Connection, user_id: str) -> str:
+def cart_hash(db: DatabaseConnection, user_id: str) -> str:
     restaurant = db.execute("SELECT restaurant_id FROM carts WHERE user_id=?", (user_id,)).fetchone()
     items = db.execute(
         "SELECT dish_id,quantity FROM cart_items WHERE user_id=? ORDER BY dish_id", (user_id,)
@@ -230,7 +282,7 @@ def cart_hash(db: sqlite3.Connection, user_id: str) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def cart_view(db: sqlite3.Connection, user: sqlite3.Row) -> dict[str, Any]:
+def cart_view(db: DatabaseConnection, user: DbRow) -> dict[str, Any]:
     rows = db.execute(
         """SELECT ci.quantity,d.* FROM cart_items ci JOIN dishes d ON d.id=ci.dish_id
            WHERE ci.user_id=? ORDER BY d.id""",
@@ -329,7 +381,7 @@ class OrderStatusResult(TypedDict):
 
 
 def add_item(
-    user: sqlite3.Row, dish_id: str, quantity: int, extra_allergens: set[str] | None = None
+    user: DbRow, dish_id: str, quantity: int, extra_allergens: set[str] | None = None
 ) -> dict[str, Any]:
     if quantity < 1 or quantity > 50:
         raise HTTPException(400, "Quantity must be between 1 and 50")
@@ -345,7 +397,11 @@ def add_item(
         existing = db.execute("SELECT restaurant_id FROM carts WHERE user_id=?", (user["id"],)).fetchone()
         if existing and existing["restaurant_id"] != dish["restaurant_id"]:
             raise HTTPException(409, "Cart already contains items from another restaurant; clear it first")
-        db.execute("INSERT OR REPLACE INTO carts(user_id,restaurant_id) VALUES (?,?)", (user["id"], dish["restaurant_id"]))
+        db.execute(
+            """INSERT INTO carts(user_id,restaurant_id) VALUES (?,?)
+               ON CONFLICT(user_id) DO UPDATE SET restaurant_id=excluded.restaurant_id""",
+            (user["id"], dish["restaurant_id"]),
+        )
         db.execute(
             """INSERT INTO cart_items(user_id,dish_id,quantity) VALUES (?,?,?)
                ON CONFLICT(user_id,dish_id) DO UPDATE SET quantity=quantity+excluded.quantity""",
@@ -354,7 +410,7 @@ def add_item(
         return cart_view(db, user)
 
 
-def preview(user: sqlite3.Row) -> PreviewResult:
+def preview(user: DbRow) -> PreviewResult:
     with connect() as db:
         cart = cart_view(db, user)
         if not cart["items"]:
@@ -373,38 +429,37 @@ def preview(user: sqlite3.Row) -> PreviewResult:
 
 
 def place(
-    user: sqlite3.Row, confirmation_id: str, confirm_over_2000: bool = False
+    user: DbRow, confirmation_id: str, confirm_over_2000: bool = False
 ) -> OrderResult:
     now = int(time.time())
     with connect() as db:
-        with db:
-            key = hashlib.sha256(confirmation_id.encode()).hexdigest()
-            confirmation = db.execute(
-                "SELECT * FROM confirmations WHERE id_hash=? AND user_id=?",
-                (key, user["id"]),
-            ).fetchone()
-            if not confirmation or confirmation["used"] or confirmation["expires_at"] < now:
-                raise HTTPException(409, "Confirmation id is invalid, expired, or already used")
-            if confirmation["cart_hash"] != cart_hash(db, user["id"]):
-                raise HTTPException(409, "Cart changed after preview; preview it again")
-            cart = cart_view(db, user)
-            if cart["total"] > 2000 and not confirm_over_2000:
-                raise HTTPException(409, "Cart exceeds ₹2,000; explicit high-value confirmation is required")
-            restaurant = db.execute("SELECT is_open FROM restaurants WHERE id=?", (cart["restaurant"]["id"],)).fetchone()
-            if not restaurant or not restaurant["is_open"]:
-                raise HTTPException(409, "Restaurant is closed and cannot accept orders")
-            db.execute("UPDATE confirmations SET used=1 WHERE id_hash=?", (key,))
-            order_id = "O" + secrets.token_hex(6).upper()
-            db.execute(
-                "INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)",
-                (order_id, user["id"], cart["restaurant"]["id"], json.dumps(cart["items"]), cart["total"], "PLACED", now, now + 5),
-            )
-            db.execute("DELETE FROM cart_items WHERE user_id=?", (user["id"],))
-            db.execute("DELETE FROM carts WHERE user_id=?", (user["id"],))
-            return {"order_id": order_id, "status": "PLACED", "total": cart["total"], "currency": "INR"}
+        key = hashlib.sha256(confirmation_id.encode()).hexdigest()
+        confirmation = db.execute(
+            "SELECT * FROM confirmations WHERE id_hash=? AND user_id=?",
+            (key, user["id"]),
+        ).fetchone()
+        if not confirmation or confirmation["used"] or confirmation["expires_at"] < now:
+            raise HTTPException(409, "Confirmation id is invalid, expired, or already used")
+        if confirmation["cart_hash"] != cart_hash(db, user["id"]):
+            raise HTTPException(409, "Cart changed after preview; preview it again")
+        cart = cart_view(db, user)
+        if cart["total"] > 2000 and not confirm_over_2000:
+            raise HTTPException(409, "Cart exceeds ₹2,000; explicit high-value confirmation is required")
+        restaurant = db.execute("SELECT is_open FROM restaurants WHERE id=?", (cart["restaurant"]["id"],)).fetchone()
+        if not restaurant or not restaurant["is_open"]:
+            raise HTTPException(409, "Restaurant is closed and cannot accept orders")
+        db.execute("UPDATE confirmations SET used=1 WHERE id_hash=?", (key,))
+        order_id = "O" + secrets.token_hex(6).upper()
+        db.execute(
+            "INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)",
+            (order_id, user["id"], cart["restaurant"]["id"], json.dumps(cart["items"]), cart["total"], "PLACED", now, now + 5),
+        )
+        db.execute("DELETE FROM cart_items WHERE user_id=?", (user["id"],))
+        db.execute("DELETE FROM carts WHERE user_id=?", (user["id"],))
+        return {"order_id": order_id, "status": "PLACED", "total": cart["total"], "currency": "INR"}
 
 
-def advance_orders(db: sqlite3.Connection, user_id: str | None = None) -> None:
+def advance_orders(db: DatabaseConnection, user_id: str | None = None) -> None:
     now = int(time.time())
     sequence = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
     sql = "SELECT * FROM orders WHERE next_status_at<=?"
@@ -423,7 +478,7 @@ def advance_orders(db: sqlite3.Connection, user_id: str | None = None) -> None:
             )
 
 
-def create_token(db: sqlite3.Connection, user_id: str) -> str:
+def create_token(db: DatabaseConnection, user_id: str) -> str:
     token = secrets.token_urlsafe(32)
     db.execute(
         "INSERT INTO tokens VALUES (?,?,?)",
@@ -639,7 +694,7 @@ def signup(profile: ProfileInput) -> dict[str, Any]:
                 (user_id, profile.email.lower(), password_hash, profile.name, profile.city, profile.address,
                  lat, lng, profile.diet, json.dumps(profile.allergens), profile.budget),
             )
-        except sqlite3.IntegrityError as exc:
+        except (sqlite3.IntegrityError, psycopg.errors.UniqueViolation) as exc:
             raise HTTPException(409, "Email already registered") from exc
         token = create_token(db, user_id)
     return {"token": token, "profile": {"id": user_id, "name": profile.name, "city": profile.city, "diet": profile.diet}}
@@ -680,7 +735,7 @@ def profile(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         return profile_dict(get_user(db, token))
 
 
-def request_user(authorization: str | None) -> sqlite3.Row:
+def request_user(authorization: str | None) -> DbRow:
     token = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else None
     with connect() as db:
         return get_user(db, token)
@@ -772,12 +827,15 @@ def api_cancel(order_id: str, authorization: str | None = Header(default=None)) 
     return {"order_id": order_id, "status": "CANCELLED"}
 
 
-def agent_reply(user: sqlite3.Row, message: str, session_id: str | None) -> dict[str, Any]:
+def agent_reply(user: DbRow, message: str, session_id: str | None) -> dict[str, Any]:
     text = message.casefold()
     calls: list[dict[str, Any]] = []
     sid = session_id or secrets.token_urlsafe(12)
     with connect() as db:
-        db.execute("INSERT OR IGNORE INTO chat_sessions(id,user_id) VALUES (?,?)", (sid, user["id"]))
+        db.execute(
+            "INSERT INTO chat_sessions(id,user_id) VALUES (?,?) ON CONFLICT(id) DO NOTHING",
+            (sid, user["id"]),
+        )
         session = db.execute("SELECT * FROM chat_sessions WHERE id=? AND user_id=?", (sid, user["id"])).fetchone()
         if not session:
             raise HTTPException(404, "Chat session not found")
@@ -915,7 +973,7 @@ def agent_reply(user: sqlite3.Row, message: str, session_id: str | None) -> dict
                 db, user, vegetarian=vegetarian, max_price=budget, max_eta=max_eta,
             )
     calls.append({"tool": "search_restaurants", "input": {"cuisine": cuisine, "vegetarian": vegetarian, "max_price": budget, "max_eta": max_eta}, "result": restaurants[:6]})
-    candidates: list[tuple[sqlite3.Row, sqlite3.Row]] = []
+    candidates: list[tuple[DbRow, DbRow]] = []
     with connect() as db:
         for restaurant in restaurants[:15]:
             menu = db.execute("SELECT * FROM dishes WHERE restaurant_id=?", (restaurant["id"],)).fetchall()

@@ -28,6 +28,36 @@ def auth(value):
     return {"Authorization": f"Bearer {value}"}
 
 
+def test_postgres_adapter_translates_parameters_and_closes_connection():
+    class RecordingConnection:
+        def __init__(self):
+            self.query = None
+            self.parameters = None
+            self.committed = False
+            self.closed = False
+
+        def execute(self, query, parameters):
+            self.query = query
+            self.parameters = parameters
+
+        def commit(self):
+            self.committed = True
+
+        def rollback(self):
+            raise AssertionError("Unexpected rollback")
+
+        def close(self):
+            self.closed = True
+
+    raw = RecordingConnection()
+    with main.DatabaseConnection(raw, "postgres") as db:
+        db.execute("SELECT id FROM users WHERE email=? AND city=?", ("a@b.c", "Pune"))
+    assert raw.query == "SELECT id FROM users WHERE email=%s AND city=%s"
+    assert raw.parameters == ("a@b.c", "Pune")
+    assert raw.committed
+    assert raw.closed
+
+
 def test_eval_token_and_profile(client):
     bearer = token(client, diet="jain", allergens=["peanut"], city="Pune", budget=400)
     profile = client.get("/api/profile", headers=auth(bearer)).json()

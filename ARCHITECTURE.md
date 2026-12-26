@@ -2,13 +2,14 @@
 
 ```text
 Browser ── REST /api/chat + commerce endpoints ─┐
-MCP client ── Streamable HTTP /mcp (Bearer) ───┼── Shared commerce/guardrail functions ── SQLite
+MCP client ── Streamable HTTP /mcp (Bearer) ───┼── Shared commerce/guardrail functions ── SQLite (local)
+                                               │                                      └── Neon Postgres (Vercel)
                                                └── Catalogue JSON seed
 ```
 
 ## Identity and isolation
 
-Sign-up/login and the evaluation-token endpoint create random user ids. The client receives an opaque bearer token; only its SHA-256 digest is stored. Each cart, chat session, confirmation, and order references a user id. API queries always scope records by the authenticated user. MCP requests are authenticated before they reach the mounted Streamable HTTP MCP server; tool handlers resolve the bearer token through the same token store.
+Sign-up/login and the evaluation-token endpoint create random user ids. The client receives an opaque bearer token; only its SHA-256 digest is stored. Each cart, chat session, confirmation, and order references a user id. API queries always scope records by the authenticated user. MCP requests are authenticated before they reach the mounted Streamable HTTP MCP server; tool handlers resolve the bearer token through the same token store. SQLite is the local default; setting `DATABASE_URL` selects PostgreSQL for Vercel/Neon.
 
 The password is salted with the random user id and hashed with PBKDF2-HMAC-SHA256. SQLite foreign keys and uniqueness constraints enforce the core relationships. This is a local/demo deployment design; production should use a managed database, TLS, rate limits, secure cookie/session practices for a browser, and a dedicated password-hashing implementation with operational key rotation.
 
