@@ -108,6 +108,15 @@ def test_diet_and_allergen_guardrails_are_server_side(client):
     assert client.post("/api/cart/items", headers=auth(allergic), json={"dish_id": dish["id"]}).status_code == 403
 
 
+def test_cart_quantity_upsert_accumulates_items(client):
+    bearer = token(client)
+    headers = auth(bearer)
+    first = client.post("/api/cart/items", headers=headers, json={"dish_id": "D0001"})
+    second = client.post("/api/cart/items", headers=headers, json={"dish_id": "D0001"})
+    assert first.status_code == second.status_code == 200
+    assert second.json()["items"][0]["quantity"] == 2
+
+
 def test_restaurant_search_filters_cuisine_and_delivery_eta(client):
     bearer = token(client, city="Mumbai")
     response = client.get(

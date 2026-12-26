@@ -407,7 +407,8 @@ def add_item(
         )
         db.execute(
             """INSERT INTO cart_items(user_id,dish_id,quantity) VALUES (?,?,?)
-               ON CONFLICT(user_id,dish_id) DO UPDATE SET quantity=quantity+excluded.quantity""",
+               ON CONFLICT(user_id,dish_id) DO UPDATE
+               SET quantity=cart_items.quantity+excluded.quantity""",
             (user["id"], dish_id, quantity),
         )
         return cart_view(db, user)
