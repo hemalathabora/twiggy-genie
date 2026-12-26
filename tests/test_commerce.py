@@ -36,6 +36,22 @@ def test_eval_token_and_profile(client):
     assert profile["budget"] == 400
 
 
+def test_signup_and_login_issue_working_tokens(client):
+    profile = {
+        "name": "Test Customer", "email": "customer@example.com", "password": "secure-password",
+        "city": "Bengaluru", "address": "MG Road", "diet": "veg",
+        "allergens": ["peanut"], "budget": 450,
+    }
+    created = client.post("/api/auth/signup", json=profile)
+    assert created.status_code == 200
+    assert client.get("/api/profile", headers=auth(created.json()["token"])).json()["address"] == "MG Road"
+    logged_in = client.post("/api/auth/login", json={
+        "email": profile["email"], "password": profile["password"],
+    })
+    assert logged_in.status_code == 200
+    assert client.get("/api/profile", headers=auth(logged_in.json()["token"])).json()["diet"] == "veg"
+
+
 def test_diet_and_allergen_guardrails_are_server_side(client):
     vegetarian = token(client)
     assert client.post("/api/cart/items", headers=auth(vegetarian), json={"dish_id": "D0002"}).status_code == 403
@@ -48,6 +64,19 @@ def test_diet_and_allergen_guardrails_are_server_side(client):
         allergen = json.loads(db.execute("SELECT allergens FROM dishes WHERE id=?", (dish["id"],)).fetchone()[0])[0]
     allergic = token(client, allergens=[allergen])
     assert client.post("/api/cart/items", headers=auth(allergic), json={"dish_id": dish["id"]}).status_code == 403
+
+
+def test_restaurant_search_filters_cuisine_and_delivery_eta(client):
+    bearer = token(client, city="Mumbai")
+    response = client.get(
+        "/api/restaurants",
+        headers=auth(bearer),
+        params={"cuisine": "Biryani", "max_eta": 60},
+    )
+    assert response.status_code == 200
+    restaurants = response.json()
+    assert restaurants
+    assert all(r["cuisine"] == "Biryani" and r["delivery_eta_minutes"] <= 60 for r in restaurants)
 
 
 def test_confirmation_is_single_use_cart_bound_and_user_scoped(client):
@@ -80,6 +109,39 @@ def test_high_value_order_requires_explicit_second_confirmation(client):
     assert client.post("/api/orders", headers=auth(bearer), json=body).status_code == 409
     body["confirm_over_2000"] = True
     assert client.post("/api/orders", headers=auth(bearer), json=body).status_code == 200
+
+
+def test_cancelled_order_remains_trackable(client):
+    bearer = token(client)
+    headers = auth(bearer)
+    assert client.post("/api/cart/items", headers=headers, json={"dish_id": "D0001"}).status_code == 200
+    confirmation = client.post("/api/orders/preview", headers=headers).json()["confirmation_id"]
+    order_id = client.post(
+        "/api/orders", headers=headers, json={"confirmation_id": confirmation}
+    ).json()["order_id"]
+    assert client.post(f"/api/orders/{order_id}/cancel", headers=headers).json()["status"] == "CANCELLED"
+    with main.connect() as db:
+        db.execute("UPDATE orders SET next_status_at=0 WHERE id=?", (order_id,))
+    tracked = client.get(f"/api/orders/{order_id}", headers=headers)
+    assert tracked.status_code == 200
+    assert tracked.json()["status"] == "CANCELLED"
+
+
+def test_order_simulator_advances_lifecycle(client):
+    bearer = token(client)
+    headers = auth(bearer)
+    client.post("/api/cart/items", headers=headers, json={"dish_id": "D0001"})
+    confirmation = client.post("/api/orders/preview", headers=headers).json()["confirmation_id"]
+    order_id = client.post(
+        "/api/orders", headers=headers, json={"confirmation_id": confirmation}
+    ).json()["order_id"]
+    expected_statuses = ["ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
+    for expected in expected_statuses:
+        with main.connect() as db:
+            db.execute("UPDATE orders SET next_status_at=0 WHERE id=?", (order_id,))
+        tracked = client.get(f"/api/orders/{order_id}", headers=headers)
+        assert tracked.status_code == 200
+        assert tracked.json()["status"] == expected
 
 
 def test_mcp_streamable_http_requires_bearer_and_initializes(client):
@@ -147,3 +209,15 @@ def test_chat_clarifies_and_waits_for_confirmation(client):
     assert suggestion["awaiting_confirmation"] is True
     assert suggestion["cart"]["items"]
     assert suggestion["cart"]["total"] <= 500
+    updated = client.post(
+        "/api/chat", headers=auth(bearer),
+        json={"message": "make it two", "session_id": suggestion["session_id"]},
+    ).json()
+    assert updated["awaiting_confirmation"] is True
+    assert updated["cart"]["items"][0]["quantity"] == 2
+    placed = client.post(
+        "/api/chat", headers=auth(bearer),
+        json={"message": "yes", "session_id": suggestion["session_id"]},
+    )
+    assert placed.status_code == 200
+    assert placed.json()["order"]["status"] == "PLACED"

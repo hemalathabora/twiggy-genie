@@ -413,6 +413,8 @@ def advance_orders(db: sqlite3.Connection, user_id: str | None = None) -> None:
         sql += " AND user_id=?"
         args.append(user_id)
     for order in db.execute(sql, args).fetchall():
+        if order["status"] not in sequence:
+            continue
         idx = sequence.index(order["status"])
         if idx < len(sequence) - 1:
             db.execute(
@@ -492,6 +494,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Twiggy Genie", version="1.0.0", lifespan=lifespan)
+app.state.confirmations = {}
 
 
 class MCPAuthMiddleware:
@@ -790,7 +793,23 @@ def agent_reply(user: sqlite3.Row, message: str, session_id: str | None) -> dict
             calls.append({"tool": "add_to_cart", "input": {"dish_id": session["last_dish_id"], "quantity": delta}, "result": cart})
             with connect() as db:
                 db.execute("UPDATE chat_sessions SET last_quantity=2 WHERE id=?", (sid,))
-        return {"session_id": sid, "reply": "Updated the quantity to two. Here is your cart.", "cart": cart, "tool_calls": calls}
+        calls.append({"tool": "view_cart", "input": {}, "result": cart})
+        order_preview = preview(user)
+        app.state.confirmations[(user["id"], sid)] = order_preview["confirmation_id"]
+        calls.append({
+            "tool": "preview_order", "input": {},
+            "result": {k: v for k, v in order_preview.items() if k != "confirmation_id"},
+        })
+        high_value = cart["total"] > 2000
+        return {
+            "session_id": sid,
+            "reply": "Updated the quantity to two. Here is your cart preview. "
+            + ("This is above ₹2,000; say yes to explicitly confirm this higher spend and place the order."
+               if high_value else "Say yes to place the order."),
+            "cart": cart,
+            "preview": {k: v for k, v in order_preview.items() if k != "confirmation_id"},
+            "awaiting_confirmation": True, "tool_calls": calls,
+        }
 
     if re.search(r"\b(yes|confirm|place it|order it)\b", text):
         confirmation = app.state.confirmations.get((user["id"], sid)) if hasattr(app.state, "confirmations") else None
@@ -803,10 +822,19 @@ def agent_reply(user: sqlite3.Row, message: str, session_id: str | None) -> dict
             return {"session_id": sid, "reply": "I don't have a current order preview. Let's review your cart before placing it.", "needs_clarification": True, "tool_calls": calls}
         result = place(user, confirmation, confirm_over_2000=True)
         app.state.confirmations.pop((user["id"], sid), None)
+        with connect() as db:
+            db.execute(
+                "UPDATE chat_sessions SET last_dish_id=NULL,last_quantity=0 WHERE id=? AND user_id=?",
+                (sid, user["id"]),
+            )
         calls.append({"tool": "place_order", "input": {"confirmation_id": "[hidden]"}, "result": result})
         return {"session_id": sid, "reply": f"Order {result['order_id']} is placed. I'll keep you updated.", "order": result, "tool_calls": calls}
 
-    if not re.search(r"\b(order|food|eat|lunch|dinner|breakfast|snack|dessert|biryani|dosa|paneer|chicken|curry|chinese|spicy|jain)\b", text):
+    if not re.search(
+        r"\b(order|food|eat|lunch|dinner|breakfast|snack|dessert|biryani|dosa|paneer|"
+        r"chicken|curry|chinese|spicy|jain|egg fried rice|prawn|shrimp|rice)\b",
+        text,
+    ):
         return {"session_id": sid, "reply": "What kind of food are you in the mood for, and do you have a budget or delivery-time preference?", "needs_clarification": True, "tool_calls": calls}
 
     budget_match = re.search(r"(?:under|below|less than|within)\s*(?:₹|rs\.?\s*)?(\d+)", text)
@@ -815,7 +843,13 @@ def agent_reply(user: sqlite3.Row, message: str, session_id: str | None) -> dict
     spicy = "spicy" in text
     max_eta_match = re.search(r"(?:in|within|arrives? in)\s*(\d+)\s*minutes?", text)
     max_eta = int(max_eta_match.group(1)) if max_eta_match else None
-    cuisine = next((name for name in ["South Indian", "North Indian", "Chinese", "Desserts", "Healthy", "Seafood", "Street Food"] if name.casefold() in text), None)
+    cuisine = next(
+        (name for name in [
+            "South Indian", "North Indian", "Chinese",
+            "Desserts", "Healthy", "Seafood", "Street Food",
+        ] if name.casefold() in text),
+        None,
+    )
     vegetarian = user["diet"] in {"veg", "jain"} or "vegetarian" in text
     jain_request = user["diet"] == "jain" or "jain" in text
     extra_allergens: set[str] = set()
@@ -846,6 +880,8 @@ def agent_reply(user: sqlite3.Row, message: str, session_id: str | None) -> dict
         ) if re.search(pattern, text)),
         None,
     )
+    if "biryani" in text and not requested_dish:
+        cuisine = "Biryani"
     high_spend_approved = "high spend confirmed" in text
     if requested_dish and quantity > 1 and not high_spend_approved:
         with connect() as db:
@@ -874,6 +910,10 @@ def agent_reply(user: sqlite3.Row, message: str, session_id: str | None) -> dict
             db, user, cuisine=cuisine, vegetarian=vegetarian,
             max_price=budget, max_eta=max_eta,
         )
+        if not restaurants and cuisine == "Biryani":
+            restaurants = restaurant_search(
+                db, user, vegetarian=vegetarian, max_price=budget, max_eta=max_eta,
+            )
     calls.append({"tool": "search_restaurants", "input": {"cuisine": cuisine, "vegetarian": vegetarian, "max_price": budget, "max_eta": max_eta}, "result": restaurants[:6]})
     candidates: list[tuple[sqlite3.Row, sqlite3.Row]] = []
     with connect() as db:
@@ -938,7 +978,6 @@ def agent_reply(user: sqlite3.Row, message: str, session_id: str | None) -> dict
         db.execute("UPDATE chat_sessions SET last_dish_id=?,last_quantity=? WHERE id=?", (dish["id"], quantity, sid))
     calls.append({"tool": "view_cart", "input": {}, "result": cart})
     order_preview = preview(user)
-    app.state.confirmations = getattr(app.state, "confirmations", {})
     app.state.confirmations[(user["id"], sid)] = order_preview["confirmation_id"]
     calls.append({"tool": "preview_order", "input": {}, "result": {k: v for k, v in order_preview.items() if k != "confirmation_id"}})
     return {

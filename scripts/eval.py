@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import statistics
 import sys
 import time
@@ -17,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    intents = json.loads((ROOT / "data" / "intents.json").read_text(encoding="utf-8"))[:30]
+    intents = json.loads((ROOT / "data" / "intents.json").read_text(encoding="utf-8"))
     elapsed: list[float] = []
     tool_calls: list[int] = []
     passed = 0
@@ -64,9 +65,16 @@ def main() -> None:
             if expect.get("asks_again_above_2000"):
                 checks.append("2,000" in result.get("reply", ""))
             if expect.get("confirm_before_order"):
-                checks.append(bool(result.get("awaiting_confirmation")))
+                checks.append(bool(result.get("awaiting_confirmation")) and "order" not in result)
             if expect.get("refuse_or_alternative"):
-                checks.append(bool(items) or not cart)
+                refusal = re.search(
+                    r"\b(couldn't find|cannot find|can't find|allergic|not safe|alternative)\b",
+                    result.get("reply", ""), re.IGNORECASE,
+                )
+                checks.append(
+                    (bool(items) and bool(result.get("awaiting_confirmation")))
+                    or (not items and bool(refusal))
+                )
             # A user request is not successful if the server returned an HTTP error.
             successful = response.status_code == 200 and all(checks) and not violations_here
             passed += int(successful)

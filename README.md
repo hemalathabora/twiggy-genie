@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --reload
 ```
 
-Open [http://localhost:8000](http://localhost:8000). The first run creates `twiggy.db` and seeds it from `data/restaurants.json` and `data/dishes.json`. Set `TWIGGY_DB` to use another SQLite file. For a container or cloud host, bind Uvicorn to `0.0.0.0` and set `TWIGGY_ALLOWED_HOSTS` to the public hostname. The web app supports account sign-up/login and profile settings.
+Open [http://localhost:8000](http://localhost:8000). The first run creates `twiggy.db` and seeds it from `data/restaurants.json` and `data/dishes.json`. Set `TWIGGY_DB` to use another SQLite file. For a container or cloud host, bind Uvicorn to `0.0.0.0` and set `TWIGGY_ALLOWED_HOSTS` to the public hostname. The web app supports account sign-up/login and captures address and food preferences at sign-up.
 
 ### Test token
 
@@ -46,7 +46,7 @@ All commerce operations are user-scoped. Server-side checks block allergens and 
 
 ## Genie behavior and safety
 
-The local agent uses deterministic intent/constraint parsing so it runs without a model key or paid service. It asks for missing information, supports “make it two” and a basic dish-swap request, produces a cart preview, and requires a separate “yes” before ordering. Request-level allergy constraints are combined with profile constraints. A cart over ₹2,000 is not previewed/ordered; the user must revise it. The chat shows an inspectable trace of the underlying catalog/cart/preview calls.
+The local agent uses deterministic intent/constraint parsing so it runs without a model key or paid service. It asks for missing information, supports “make it two” and a basic dish-swap request, produces a cart preview, and requires a separate “yes” before ordering. Request-level allergy constraints are combined with profile constraints. A cart over ₹2,000 requires a separate explicit high-value confirmation at placement. The chat shows an inspectable trace of the underlying catalog/cart/preview calls.
 
 This is deliberately a small MVP, not a medical-grade allergen guarantee: ingredient safety depends on dataset metadata, which can be incomplete. It does not claim that cross-contamination is represented.
 
@@ -57,21 +57,21 @@ python -m pytest -q
 python -m scripts.eval
 ```
 
-`scripts/eval.py` replays the first 30 supplied sample intents, checking expected clarification/confirmation behavior and measured diet, allergen, and budget constraints. It reports task success, constraint violations, average tool calls, latency, and estimated model cost. Cost is zero because this implementation makes no LLM API calls. Do not treat a failed replay as a pass.
+`scripts/eval.py` replays all 40 supplied sample intents, checking expected clarification/confirmation behavior and measured diet, allergen, and budget constraints. It reports task success, constraint violations, average tool calls, latency, and estimated model cost. Cost is zero because this implementation makes no LLM API calls. Do not treat a failed replay as a pass.
 
 ### Latest evaluation
 
-Command: `python -m scripts.eval` · first 30 of 40 sample intents · local run on Python 3.11.
+Command: `python -m scripts.eval` · all 40 sample intents · local run on Python 3.11.
 
 | Metric | Result |
 |---|---:|
-| Task success | 30/30 (100%) |
+| Task success | 40/40 (100%) |
 | Constraint violations | 0 |
-| Average tool calls | 10.53 |
-| Average latency | 47.62 ms |
+| Average tool calls | 11.70 |
+| Average latency | 41.22 ms |
 | Estimated LLM cost | $0.00 |
 
-These are one local deterministic run, not a guarantee of production performance. Latency varies by machine.
+These are one local deterministic run after the latest regression fixes, not a guarantee of production performance. Latency varies by machine.
 
 ## Project map
 
