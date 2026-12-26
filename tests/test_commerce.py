@@ -33,12 +33,21 @@ def test_postgres_adapter_translates_parameters_and_closes_connection():
         def __init__(self):
             self.query = None
             self.parameters = None
+            self.many_query = None
+            self.many_parameters = None
             self.committed = False
             self.closed = False
 
         def execute(self, query, parameters):
             self.query = query
             self.parameters = parameters
+
+        def cursor(self):
+            return self
+
+        def executemany(self, query, parameters):
+            self.many_query = query
+            self.many_parameters = parameters
 
         def commit(self):
             self.committed = True
@@ -52,8 +61,11 @@ def test_postgres_adapter_translates_parameters_and_closes_connection():
     raw = RecordingConnection()
     with main.DatabaseConnection(raw, "postgres") as db:
         db.execute("SELECT id FROM users WHERE email=? AND city=?", ("a@b.c", "Pune"))
+        db.executemany("INSERT INTO dishes(id, price) VALUES (?, ?)", [("D1", 10), ("D2", 20)])
     assert raw.query == "SELECT id FROM users WHERE email=%s AND city=%s"
     assert raw.parameters == ("a@b.c", "Pune")
+    assert raw.many_query == "INSERT INTO dishes(id, price) VALUES (%s, %s)"
+    assert raw.many_parameters == [("D1", 10), ("D2", 20)]
     assert raw.committed
     assert raw.closed
 

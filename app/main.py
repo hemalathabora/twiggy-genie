@@ -56,6 +56,9 @@ class DatabaseConnection:
     def executemany(self, query: str, parameters: Any) -> Any:
         if self.backend == "postgres":
             query = query.replace("?", "%s")
+            cursor = self.connection.cursor()
+            cursor.executemany(query, parameters)
+            return cursor
         return self.connection.executemany(query, parameters)
 
     def executescript(self, script: str) -> None:
